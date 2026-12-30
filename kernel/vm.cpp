@@ -214,18 +214,38 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 }  // namespace
 
+// Linux before 4.17 ignores MAP_FIXED_NOREPLACE and treats the address as a hint.
+// If the hint was not honoured, check that the range is free, then take it with MAP_FIXED.
+static void* reserve_guest_range() {
+  void* want = reinterpret_cast<void*>(kGuestLo);
+  const size_t len = g_guest_hi - kGuestLo;
+  const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+  void* r = mmap(want, len, PROT_NONE, flags | MAP_FIXED_NOREPLACE, -1, 0);
+  if (r == want || r == MAP_FAILED) return r;
+  munmap(r, len);
+  FILE* f = fopen("/proc/self/maps", "re");
+  if (!f) { errno = EEXIST; return MAP_FAILED; }
+  char line[4096];
+  bool busy = false;
+  while (!busy && fgets(line, sizeof line, f)) {
+    unsigned long long a = 0, b = 0;
+    if (sscanf(line, "%llx-%llx", &a, &b) == 2) busy = a < g_guest_hi && kGuestLo < b;
+  }
+  fclose(f);
+  if (busy) { errno = EEXIST; return MAP_FAILED; }
+  return mmap(want, len, PROT_NONE, flags | MAP_FIXED, -1, 0);
+}
+
 void reserve_all() {
   void* r = MAP_FAILED;
   if (identity::mac()) {
     for (uint64_t hi : {kGuestHiMac, kGuestHiMacFallback, kGuestHiMacLegacy}) {
       g_guest_hi = hi;
-      r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
-               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+      r = reserve_guest_range();
       if (r == reinterpret_cast<void*>(kGuestLo)) break;
     }
   } else {
-    r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    r = reserve_guest_range();
   }
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
